@@ -7,12 +7,15 @@ import pandas as pd
 from sklearn.ensemble import IsolationForest
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
 
-SYNTH_DIR = Path("data/synthetic")
-PROCESSED_DIR = Path("data/processed")
-MODELS_DIR = Path("models")
+ROOT = Path(__file__).resolve().parents[2]
+SYNTH_DIR = ROOT / "data" / "synthetic"
+PROCESSED_DIR = ROOT / "data" / "processed"
+MODELS_DIR = ROOT / "models"
 TRAIN_MONTHS = 30
 CONTAMINATION = 0.02
 RANDOM_STATE = 42
+N_JOBS = 2  # project-wide CPU limit
+STD_FLOOR = 0.05  # prevents huge z-scores for categories with near-constant history
 FEATURES = ["z_log_amount", "log_ratio_to_median"]
 
 
@@ -28,11 +31,13 @@ def add_features(df: pd.DataFrame, stats: pd.DataFrame | None = None):
             .agg(median_log="median", mean_log="mean", std_log="std")
             .reset_index()
         )
-        stats["std_log"] = stats["std_log"].fillna(0) + 1e-6
+        stats["std_log"] = stats["std_log"].fillna(0).clip(lower=STD_FLOOR)
 
     df = df.merge(stats, on=["company_id", "category"], how="left")
-    df["z_log_amount"] = (df["log_amount"] - df["mean_log"]) / df["std_log"]
-    df["log_ratio_to_median"] = df["log_amount"] - df["median_log"]
+
+    # Pairs with no training history get neutral features (0 = "typical").
+    df["z_log_amount"] = ((df["log_amount"] - df["mean_log"]) / df["std_log"]).fillna(0.0)
+    df["log_ratio_to_median"] = (df["log_amount"] - df["median_log"]).fillna(0.0)
     return df, stats
 
 
@@ -49,7 +54,7 @@ def run() -> None:
         n_estimators=300,
         contamination=CONTAMINATION,
         random_state=RANDOM_STATE,
-        n_jobs=-1,
+        n_jobs=N_JOBS,
     )
     model.fit(train[FEATURES])
 
@@ -73,12 +78,16 @@ def run() -> None:
 
     MODELS_DIR.mkdir(exist_ok=True)
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"model": model, "stats": stats, "features": FEATURES}, MODELS_DIR / "expense_anomaly_iforest.joblib")
+    joblib.dump(
+        {"model": model, "stats": stats, "features": FEATURES},
+        MODELS_DIR / "expense_anomaly_iforest.joblib",
+    )
     results.to_csv(PROCESSED_DIR / "expense_anomaly_results.csv", index=False)
     df.to_csv(PROCESSED_DIR / "expense_anomaly_flags.csv", index=False)
 
+    holdout_months = TRAIN_MONTHS and len(months) - TRAIN_MONTHS
     pd.set_option("display.width", 200)
-    print("Holdout results (last 6 months):")
+    print(f"Holdout results (last {holdout_months} months):")
     print(results.round(4).to_string(index=False))
 
     per_category = test.assign(pred=pred).groupby("category").apply(
