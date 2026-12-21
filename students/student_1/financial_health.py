@@ -1,11 +1,4 @@
-"""Financial health assessment: ratio-based score (0-100) and risk category.
 
-Pipeline:
-1. Scale each selected ratio to 0-1 using 1st and 99th percentile limits learned from training data.
-2. Invert ratios where lower is better (for example, debt ratio).
-3. Combine the scaled ratios into a weighted health score from 0 to 100.
-4. Split companies into High, Medium and Low risk using tercile cut-offs learned from training data.
-"""
 from pathlib import Path
 
 import pandas as pd

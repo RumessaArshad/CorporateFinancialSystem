@@ -1,0 +1,7 @@
+Cash-flow forecasting results
+
+We forecast monthly net cash-flow for 500 synthetic companies using 30 months of training data and a 6-month holdout. Three models were compared: a naive forecast (last observed value), a seasonal naive forecast (value from 12 months earlier), and Holt-Winters exponential smoothing with additive trend and seasonality (ETS). Performance was measured using mean absolute error (MAE) and root mean squared error (RMSE), averaged across companies.
+
+ETS achieved the lowest average error (MAE 34,612; RMSE 41,229), improving on the naive baseline (MAE 43,121) by about 20% and on the seasonal naive baseline (MAE 36,335) by about 5%. The improvement over the seasonal baseline is modest, which suggests that most of the predictable structure in the data is captured by simple seasonal patterns.
+
+These results should be interpreted with caution. The cash-flow data is synthetic, generated from a seasonal sine pattern, a linear growth rate, and random noise linked to the company's ratios. Real cash-flows contain irregular shocks, structural breaks, and events that these simulated series do not capture, so the size of the ETS advantage on real data may differ.

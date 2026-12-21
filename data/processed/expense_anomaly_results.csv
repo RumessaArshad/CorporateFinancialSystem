@@ -1,0 +1,2 @@
+holdout_rows,holdout_anomalies,roc_auc,precision,recall,f1,flagged
+12000,238,0.9999946416247165,1.0,0.9789915966386554,0.9893842887473461,233

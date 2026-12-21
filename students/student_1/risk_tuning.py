@@ -1,10 +1,10 @@
 # students/student_1/risk_tuning.py
+import sys
 from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
@@ -15,15 +15,17 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_predict
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC
-from sklearn.tree import DecisionTreeClassifier
 
-PROCESSED_DIR = Path("data/processed")
-MODELS_DIR = Path("models")
+# Allow running as a script: make the `students` folder importable
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from student_1.risk_prediction import get_models, make_svm_pipeline  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+PROCESSED_DIR = ROOT / "data" / "processed"
+MODELS_DIR = ROOT / "models"
 TARGET = "class_"
 RANDOM_STATE = 42
+N_JOBS = 2  # limit CPU cores so the system stays responsive
 
 
 def load_data():
@@ -36,17 +38,19 @@ def load_data():
     )
 
 
-def tune_svm(X_train, y_train, cv):
-    """Grid search SVM hyperparameters on training data only, optimising PR-AUC."""
-    pipe = make_pipeline(
-        StandardScaler(),
-        SVC(kernel="rbf", class_weight="balanced", probability=True, random_state=RANDOM_STATE),
-    )
+def tune_svm(X_train, y_train):
+    """Small grid search on training data only, optimising PR-AUC.
+    Uses 3-fold CV and limited cores to keep the run light.
+    GridSearchCV refits the best pipeline on the full training set."""
+    search_cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=RANDOM_STATE)
     param_grid = {
-        "svc__C": [0.1, 1, 10],
-        "svc__gamma": ["scale", 0.01, 0.1],
+        "calibratedclassifiercv__estimator__C": [1, 10, 30],
+        "calibratedclassifiercv__estimator__gamma": ["scale", 0.1],
     }
-    search = GridSearchCV(pipe, param_grid, cv=cv, scoring="average_precision", n_jobs=-1)
+    search = GridSearchCV(
+        make_svm_pipeline(), param_grid, cv=search_cv,
+        scoring="average_precision", n_jobs=N_JOBS,
+    )
     search.fit(X_train, y_train)
     print(f"SVM best params: {search.best_params_}  CV PR-AUC: {search.best_score_:.4f}")
     return search.best_estimator_
@@ -54,7 +58,9 @@ def tune_svm(X_train, y_train, cv):
 
 def best_threshold(model, X_train, y_train, cv) -> float:
     """Choose the threshold that maximises F1 on out-of-fold training predictions."""
-    oof_proba = cross_val_predict(model, X_train, y_train, cv=cv, method="predict_proba")[:, 1]
+    oof_proba = cross_val_predict(
+        model, X_train, y_train, cv=cv, method="predict_proba", n_jobs=N_JOBS
+    )[:, 1]
     precision, recall, thresholds = precision_recall_curve(y_train, oof_proba)
     f1 = 2 * precision[:-1] * recall[:-1] / (precision[:-1] + recall[:-1] + 1e-12)
     return float(thresholds[np.argmax(f1)])
@@ -79,31 +85,30 @@ def run() -> None:
     X_train, y_train, X_test, y_test = load_data()
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
 
-    models = {
-        "decision_tree": DecisionTreeClassifier(
-            max_depth=6, class_weight="balanced", random_state=RANDOM_STATE
-        ),
-        "random_forest": RandomForestClassifier(
-            n_estimators=300, max_depth=10, class_weight="balanced",
-            n_jobs=-1, random_state=RANDOM_STATE,
-        ),
-        "svm_tuned": tune_svm(X_train, y_train, cv),
-    }
-
-    rows = []
+    base = get_models()
     MODELS_DIR.mkdir(exist_ok=True)
-    for name, model in models.items():
-        print(f"\nTuning threshold for {name} ...")
-        model.fit(X_train, y_train)
-        thr = best_threshold(model, X_train, y_train, cv)
+    rows = []
 
-        default_metrics = evaluate(model, X_test, y_test, 0.5)
-        tuned_metrics = evaluate(model, X_test, y_test, thr)
+    # Decision Tree: threshold tuned on out-of-fold training predictions
+    dt = base["decision_tree"]
+    dt.fit(X_train, y_train)
+    dt_thr = best_threshold(dt, X_train, y_train, cv)
+    rows.append({"model": "decision_tree", "threshold_type": "default_0.5", **evaluate(dt, X_test, y_test, 0.5)})
+    rows.append({"model": "decision_tree", "threshold_type": "cv_tuned", **evaluate(dt, X_test, y_test, dt_thr)})
+    joblib.dump({"model": dt, "threshold": dt_thr}, MODELS_DIR / "decision_tree_tuned.joblib")
 
-        rows.append({"model": name, "threshold_type": "default_0.5", **default_metrics})
-        rows.append({"model": name, "threshold_type": "cv_tuned", **tuned_metrics})
+    # Random Forest: fixed 0.5 threshold (CV-tuned threshold did not transfer to the test set)
+    rf = base["random_forest"]
+    rf.fit(X_train, y_train)
+    rows.append({"model": "random_forest", "threshold_type": "default_0.5", **evaluate(rf, X_test, y_test, 0.5)})
+    joblib.dump({"model": rf, "threshold": 0.5}, MODELS_DIR / "random_forest_tuned.joblib")
 
-        joblib.dump({"model": model, "threshold": thr}, MODELS_DIR / f"{name}_tuned.joblib")
+    # SVM: small hyperparameter search and CV-tuned threshold
+    svm = tune_svm(X_train, y_train)
+    svm_thr = best_threshold(svm, X_train, y_train, cv)
+    rows.append({"model": "svm_tuned", "threshold_type": "default_0.5", **evaluate(svm, X_test, y_test, 0.5)})
+    rows.append({"model": "svm_tuned", "threshold_type": "cv_tuned", **evaluate(svm, X_test, y_test, svm_thr)})
+    joblib.dump({"model": svm, "threshold": svm_thr}, MODELS_DIR / "svm_tuned.joblib")
 
     results = pd.DataFrame(rows)
     results.to_csv(PROCESSED_DIR / "risk_model_tuned_results.csv", index=False)

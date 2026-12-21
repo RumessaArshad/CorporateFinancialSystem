@@ -3,6 +3,7 @@ from pathlib import Path
 
 import joblib
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -15,21 +16,36 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import QuantileTransformer
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 
-PROCESSED_DIR = Path("data/processed")
-MODELS_DIR = Path("models")
+ROOT = Path(__file__).resolve().parents[2]
+PROCESSED_DIR = ROOT / "data" / "processed"
+MODELS_DIR = ROOT / "models"
 TARGET = "class_"
 RANDOM_STATE = 42
+N_JOBS = 2  # limit CPU cores so the system stays responsive
+
+
+def make_svm_pipeline():
+    """SVM with quantile scaling (robust to extreme financial ratios) and
+    calibrated probabilities (replaces the deprecated SVC(probability=True))."""
+    return make_pipeline(
+        QuantileTransformer(output_distribution="normal", random_state=RANDOM_STATE),
+        CalibratedClassifierCV(
+            SVC(kernel="rbf", class_weight="balanced", random_state=RANDOM_STATE),
+            cv=5,
+            ensemble=False,
+        ),
+    )
 
 
 def get_models() -> dict:
     """Return the four classifiers. Scaling is applied where the algorithm needs it."""
     return {
         "logistic_regression": make_pipeline(
-            StandardScaler(),
+            QuantileTransformer(output_distribution="normal", random_state=RANDOM_STATE),
             LogisticRegression(class_weight="balanced", max_iter=2000, random_state=RANDOM_STATE),
         ),
         "decision_tree": DecisionTreeClassifier(
@@ -37,12 +53,9 @@ def get_models() -> dict:
         ),
         "random_forest": RandomForestClassifier(
             n_estimators=300, max_depth=10, class_weight="balanced",
-            n_jobs=-1, random_state=RANDOM_STATE,
+            n_jobs=N_JOBS, random_state=RANDOM_STATE,
         ),
-        "svm": make_pipeline(
-            StandardScaler(),
-            SVC(kernel="rbf", class_weight="balanced", probability=True, random_state=RANDOM_STATE),
-        ),
+        "svm": make_svm_pipeline(),
     }
 
 
@@ -71,18 +84,19 @@ def run() -> None:
 
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
     results = []
+    MODELS_DIR.mkdir(exist_ok=True)
 
     for name, model in get_models().items():
         print(f"Training {name} ...")
         # Model selection uses only training data (5-fold CV, PR-AUC because classes are imbalanced)
-        cv_pr_auc = cross_val_score(model, X_train, y_train, cv=cv, scoring="average_precision").mean()
+        cv_pr_auc = cross_val_score(
+            model, X_train, y_train, cv=cv, scoring="average_precision", n_jobs=N_JOBS
+        ).mean()
 
         model.fit(X_train, y_train)
         test_metrics = evaluate(model, X_test, y_test)
 
-        MODELS_DIR.mkdir(exist_ok=True)
         joblib.dump(model, MODELS_DIR / f"{name}.joblib")
-
         results.append({"model": name, "cv_pr_auc": cv_pr_auc, **test_metrics})
 
     results_df = pd.DataFrame(results).sort_values("cv_pr_auc", ascending=False)
